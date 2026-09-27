@@ -78,6 +78,9 @@ struct UsbAudioFormat {
     bool isCapture = false;  // True when this alt-setting feeds data IN from the device (ADC/mic)
     int feedbackEpAddr = -1; // Iso IN feedback EP for playback alt-settings; -1 for capture
     int clockSourceId = -1;  // Resolved via AS_GENERAL.bTerminalLink -> Terminal.bCSourceID
+    // AudioControl interface that owns this streaming interface. Composite USB
+    // devices can expose more than one audio function.
+    int controlInterfaceNum = -1;
 };
 
 class UsbAudioDriver {
@@ -193,8 +196,8 @@ public:
 private:
     bool setInterfaceAltSetting(int interface_num, int alt_setting);
     bool setSampleRate(int endpoint, int rate);
-    bool setSampleRateUAC2(int clockId, int rate);
-    std::vector<int> queryUac2SampleRates(int clockId);
+    bool setSampleRateUAC2(int clockId, int rate, int controlInterfaceNum = -1);
+    std::vector<int> queryUac2SampleRates(int clockId, int controlInterfaceNum = -1);
     bool queryHwVolumeRange();
     // Per-transfer callback context. libusb hands `user_data` back on every
     // completion, so carrying the queue slot in it turns the callback's
@@ -375,6 +378,13 @@ private:
     int capDiagPacketsWithData = 0;
     int capDiagPacketsCompletedEmpty = 0;
     int capDiagPacketsNonCompleted = 0;
+    // First-packet rate probe. SET_CUR often cannot be read back (GET_CUR
+    // stalls), and a failed GET_RANGE fills the format table with a hardcoded
+    // list — so the requested capRate can be 4–8× away from the ADC clock.
+    // startCapture() waits for a handful of iso IN packets and snaps capRate
+    // to the measured samples/microframe before returning.
+    std::atomic<int> capMeasurePackets{0};
+    std::atomic<int64_t> capMeasureBytes{0};
 };
 
 #endif // USB_AUDIO_H

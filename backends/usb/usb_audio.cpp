@@ -346,6 +346,11 @@ bool UsbAudioDriver::parseDescriptors() {
     // We also collect Feature Units here so we can pick the playback-chain FU
     // for hardware volume control.
     std::vector<int> clockSourceIds;
+    // UAC headers enumerate the AS interfaces in their audio function. Keep
+    // that ownership instead of using the last AC interface encountered.
+    std::unordered_map<int, int> streamingToControl;
+    std::unordered_map<int, int> clockToControl;
+    std::vector<int> controlInterfaces;
     std::unordered_map<int, int> terminalToClock;
     // Terminal IDs whose wTerminalType == 0x0101 (USB streaming) coming IN
     // to the audio function -- i.e., the playback-path entry points.
@@ -369,6 +374,10 @@ bool UsbAudioDriver::parseDescriptors() {
             if (alt.bInterfaceClass != 1 || alt.bInterfaceSubClass != 1) continue;
 
             acInterfaceNum = alt.bInterfaceNumber;
+            if (std::find(controlInterfaces.begin(), controlInterfaces.end(), acInterfaceNum)
+                    == controlInterfaces.end()) {
+                controlInterfaces.push_back(acInterfaceNum);
+            }
             const uint8_t* extra = alt.extra;
             int extraLen = alt.extra_length;
             int pos = 0;
@@ -387,6 +396,17 @@ bool UsbAudioDriver::parseDescriptors() {
                         }
                         LOGI("UAC version: %d (bcdADC=0x%04x) on interface %d",
                              uacVersion, bcdADC, acInterfaceNum);
+
+                        // UAC2 Header: bInCollection at byte 9 (after
+                        // bCategory, wTotalLength, and bmControls), followed by
+                        // AS interface numbers at byte 10. UAC1 uses bytes 7/8.
+                        const int collectionOffset = bcdADC >= UAC_VERSION_2 ? 9 : 7;
+                        const int interfacesOffset = collectionOffset + 1;
+                        if (descLen > collectionOffset) {
+                            const int count = extra[pos + collectionOffset];
+                            for (int n = 0; n < count && interfacesOffset + n < descLen; ++n)
+                                streamingToControl[extra[pos + interfacesOffset + n]] = acInterfaceNum;
+                        }
                     }
                     // UAC2 Clock Source descriptor
                     if (uacVersion == 2 && subType == UAC_CLOCK_SOURCE && descLen >= 5) {
@@ -396,7 +416,8 @@ bool UsbAudioDriver::parseDescriptors() {
                                 == clockSourceIds.end()) {
                             clockSourceIds.push_back(csId);
                         }
-                        LOGD("UAC2 Clock Source ID: %d", csId);
+                        clockToControl[csId] = acInterfaceNum;
+                        LOGD("UAC2 Clock Source ID: %d (AC iface %d)", csId, acInterfaceNum);
                     }
                     // UAC2 Input Terminal (data flowing INTO audio function): bCSourceID at offset 7
                     if (uacVersion == 2 && subType == UAC_INPUT_TERMINAL && descLen >= 8) {
@@ -504,7 +525,9 @@ bool UsbAudioDriver::parseDescriptors() {
     std::unordered_map<int, std::vector<int>> clockRates;
     if (uacVersion >= 2) {
         for (int csId : clockSourceIds) {
-            clockRates[csId] = queryUac2SampleRates(csId);
+            auto ac = clockToControl.find(csId);
+            const int control = ac != clockToControl.end() ? ac->second : acInterfaceNum;
+            clockRates[csId] = queryUac2SampleRates(csId, control);
         }
     }
 
@@ -726,6 +749,19 @@ bool UsbAudioDriver::parseDescriptors() {
                 fmt.isCapture = isCaptureAs;
                 fmt.feedbackEpAddr = fbEp;
                 fmt.clockSourceId = resolvedClockId;
+                auto control = streamingToControl.find(alt.bInterfaceNumber);
+                if (control != streamingToControl.end()) {
+                    fmt.controlInterfaceNum = control->second;
+                } else {
+                    // Some UAC2 devices (including the UMC204) leave the AC
+                    // header's interface collection empty. Audio functions are
+                    // still laid out as AC followed by their AS interfaces, so
+                    // use the nearest preceding AC interface as the owner.
+                    fmt.controlInterfaceNum = acInterfaceNum;
+                    for (int candidate : controlInterfaces)
+                        if (candidate <= alt.bInterfaceNumber)
+                            fmt.controlInterfaceNum = candidate;
+                }
                 formats.push_back(fmt);
             }
         }
@@ -822,7 +858,7 @@ bool UsbAudioDriver::setSampleRate(int endpoint, int rate) {
     return true;
 }
 
-bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate) {
+bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate, int controlInterfaceNum) {
     // UAC2: 4-byte SET_CUR to clock source entity on AC interface
     uint8_t data[4];
     data[0] = static_cast<uint8_t>(rate & 0xFF);
@@ -832,7 +868,8 @@ bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate) {
 
     // wValue = CS << 8 | CN, CS = SAM_FREQ_CONTROL (0x01), CN = 0
     // wIndex = clock source ID << 8 | interface number
-    uint16_t wIndex = (uint16_t)((clockId << 8) | acInterfaceNum);
+    const int control = controlInterfaceNum >= 0 ? controlInterfaceNum : acInterfaceNum;
+    uint16_t wIndex = (uint16_t)((clockId << 8) | control);
 
     int rc = libusb_control_transfer(handle,
         LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
@@ -842,8 +879,8 @@ bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate) {
         data, 4, 1000);
 
     if (rc < 0) {
-        LOGE("UAC2 setSampleRate(%d) clockId=%d failed: %s",
-             rate, clockId, libusb_error_name(rc));
+        LOGE("UAC2 setSampleRate(%d) clockId=%d AC iface=%d failed: %s",
+             rate, clockId, control, libusb_error_name(rc));
         return false;
     }
 
@@ -1001,26 +1038,27 @@ bool UsbAudioDriver::setHwMute(bool muted) {
     return true;
 }
 
-std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId) {
+std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId, int controlInterfaceNum) {
     // UAC2 GET RANGE on CS_SAM_FREQ_CONTROL of the clock source unit.
     // Response: wNumSubRanges (2 bytes) followed by N * (dMIN, dMAX, dRES) of 4
     // bytes each (12 bytes per sub-range). All values little-endian.
     std::vector<int> result;
     if (!handle) return result;
 
+    const int control = controlInterfaceNum >= 0 ? controlInterfaceNum : acInterfaceNum;
     const uint8_t bmRequest = LIBUSB_ENDPOINT_IN
                             | LIBUSB_REQUEST_TYPE_CLASS
                             | LIBUSB_RECIPIENT_INTERFACE;
     const uint8_t bRequest = 0x02;  // RANGE
     const uint16_t wValue = (UAC2_CS_CONTROL_SAM_FREQ << 8);
-    const uint16_t wIndex = (uint16_t)((clockId << 8) | acInterfaceNum);
+    const uint16_t wIndex = (uint16_t)((clockId << 8) | control);
 
     // Some Android USB stacks require the AC interface to be claimed before
     // accepting class-specific control transfers to it. Claim here, release
     // after; start() will re-claim later.
     bool tempClaim = false;
-    if (acInterfaceNum >= 0 && !acInterfaceClaimed) {
-        if (libusb_claim_interface(handle, acInterfaceNum) == 0) {
+    if (control >= 0 && !acInterfaceClaimed) {
+        if (libusb_claim_interface(handle, control) == 0) {
             tempClaim = true;
         }
     }
@@ -1030,15 +1068,15 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId) {
     int rc = libusb_control_transfer(handle, bmRequest, bRequest, wValue, wIndex,
                                      header, sizeof(header), 1000);
     if (rc < 2) {
-        LOGI("UAC2 GET RANGE header read failed (rc=%d), falling back to hardcoded rates",
-             rc);
-        if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
+        LOGI("UAC2 GET RANGE header read failed (rc=%d clock=%d AC=%d), falling back to hardcoded rates",
+             rc, clockId, control);
+        if (tempClaim) libusb_release_interface(handle, control);
         return result;
     }
     uint16_t numSubRanges = (uint16_t)header[0] | ((uint16_t)header[1] << 8);
     if (numSubRanges == 0) {
         LOGI("UAC2 GET RANGE: zero sub-ranges reported");
-        if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
+        if (tempClaim) libusb_release_interface(handle, control);
         return result;
     }
 
@@ -1048,7 +1086,7 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId) {
                                  buf.data(), (uint16_t)totalLen, 1000);
     if (rc < totalLen) {
         LOGI("UAC2 GET RANGE full read short (rc=%d expected=%d)", rc, totalLen);
-        if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
+        if (tempClaim) libusb_release_interface(handle, control);
         return result;
     }
 
@@ -1088,7 +1126,7 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId) {
         }
     }
 
-    if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
+    if (tempClaim) libusb_release_interface(handle, control);
 
     std::sort(result.begin(), result.end());
     result.erase(std::unique(result.begin(), result.end()), result.end());
@@ -1152,6 +1190,8 @@ bool UsbAudioDriver::configure(int sampleRate, int channels, int bitDepth, bool 
          best->sampleRate, best->channels, best->bitDepth);
 
     activeFormat = *best;
+    if (activeFormat.controlInterfaceNum >= 0)
+        acInterfaceNum = activeFormat.controlInterfaceNum;
     configuredRate = sampleRate;
     configuredChannels = best->channels;
     configuredBitDepth = best->bitDepth;
@@ -1587,7 +1627,8 @@ bool UsbAudioDriver::start() {
     int csIdForStart = activeFormat.clockSourceId >= 0
             ? activeFormat.clockSourceId : clockSourceId;
     if (uacVersion >= 2 && csIdForStart >= 0) {
-        if (!setSampleRateUAC2(csIdForStart, configuredRate)) {
+        if (!setSampleRateUAC2(csIdForStart, configuredRate,
+                               activeFormat.controlInterfaceNum)) {
             // DAC rejected the rate. Abort before shipping isochronous packets:
             // sending data at a rate the DAC isn't clocking for produces loud
             // noise on the analog output, which is worse than silence.
@@ -2425,6 +2466,8 @@ bool UsbAudioDriver::configureCapture(int sampleRate, int channels, int bitDepth
     }
 
     capActiveFormat = *best;
+    if (capActiveFormat.controlInterfaceNum >= 0)
+        acInterfaceNum = capActiveFormat.controlInterfaceNum;
     capRate = sampleRate;
     capChannels = best->channels;
     capBitDepth = best->bitDepth;
@@ -2487,6 +2530,10 @@ void UsbAudioDriver::handleCaptureComplete(struct libusb_transfer* transfer, int
         }
         uint8_t* src = transfer->buffer + (capEffectiveMaxPkt * p);
         if (capRingBuffer) capRingBuffer->write(src, len);
+        if (capMeasurePackets.load(std::memory_order_relaxed) < 64) {
+            capMeasureBytes.fetch_add(len, std::memory_order_relaxed);
+            capMeasurePackets.fetch_add(1, std::memory_order_relaxed);
+        }
         packetsOk++;
     }
 
@@ -2671,13 +2718,15 @@ bool UsbAudioDriver::startCapture() {
             if (warmupRate > 0) {
                 LOGI("Capture warm-up: SET_CUR %d Hz before real %d Hz (clk %d)",
                      warmupRate, capRate, capClockId);
-                setSampleRateUAC2(capClockId, warmupRate);
+                setSampleRateUAC2(capClockId, warmupRate,
+                                  capActiveFormat.controlInterfaceNum);
                 usleep(10000);
             } else {
                 LOGI("Capture warm-up skipped: no alternative rate on clock %d",
                      capClockId);
             }
-            if (!setSampleRateUAC2(capClockId, capRate)) {
+            if (!setSampleRateUAC2(capClockId, capRate,
+                                   capActiveFormat.controlInterfaceNum)) {
                 LOGE("startCapture(): ADC rejected sample rate %d Hz", capRate);
                 stopCapture();
                 return false;
@@ -2721,6 +2770,8 @@ bool UsbAudioDriver::startCapture() {
     capDiagPacketsWithData = 0;
     capDiagPacketsCompletedEmpty = 0;
     capDiagPacketsNonCompleted = 0;
+    capMeasurePackets.store(0, std::memory_order_relaxed);
+    capMeasureBytes.store(0, std::memory_order_relaxed);
 
     for (int i = 0; i < capNumTransfers; i++) {
         rc = libusb_submit_transfer(capTransfers[i]);
@@ -2738,6 +2789,43 @@ bool UsbAudioDriver::startCapture() {
     LOGI("%d/%d capture transfers submitted", capActiveTransfers.load(), capNumTransfers);
 
     ensureEventThread();
+
+    // The requested capRate is what we SET_CUR'd, but GET_CUR stalls on this
+    // class of ADC (rc=-9) and a failed GET_RANGE fills the format table with
+    // a hardcoded list. Iso packet size is the clock we actually have: at high
+    // speed each packet is one 125 µs microframe, so
+    // samples_per_packet * 8000 = Hz. Snap to a standard rate and relabel
+    // before the caller inits FLAC.
+    for (int i = 0; i < 50 && capMeasurePackets.load(std::memory_order_relaxed) < 16; ++i)
+        usleep(10000);
+    const int nPkts = capMeasurePackets.load(std::memory_order_relaxed);
+    const int64_t nBytes = capMeasureBytes.load(std::memory_order_relaxed);
+    if (nPkts >= 8 && bytesPerFrame > 0) {
+        const int microframesPerSec = isHighSpeed ? 8000 : 1000;
+        const int measured = (int)((nBytes * (int64_t)microframesPerSec
+                                    + (int64_t)nPkts * bytesPerFrame / 2)
+                                   / ((int64_t)nPkts * bytesPerFrame));
+        static const int kRates[] = {44100, 48000, 88200, 96000, 176400, 192000,
+                                     352800, 384000, 705600, 768000};
+        int snapped = measured;
+        int bestErr = measured;
+        for (int r : kRates) {
+            int e = r > measured ? r - measured : measured - r;
+            if (e < bestErr) { bestErr = e; snapped = r; }
+        }
+        if (bestErr > measured / 20) snapped = measured;  // >5 %: keep raw
+        if (snapped != capRate) {
+            LOGI("Capture clock is %d Hz (requested %d, %d iso pkts avg %d B) — labelling wire rate",
+                 snapped, capRate, nPkts, (int)(nBytes / nPkts));
+            capRate = snapped;
+        } else {
+            LOGI("Capture clock confirmed %d Hz (%d iso pkts avg %d B)",
+                 capRate, nPkts, (int)(nBytes / nPkts));
+        }
+    } else {
+        LOGI("Capture clock probe got %d iso pkts — keeping requested %d Hz",
+             nPkts, capRate);
+    }
 
     LOGI("USB audio capture started (%d transfers, ring=%d bytes)",
          capNumTransfers, ringSize);
