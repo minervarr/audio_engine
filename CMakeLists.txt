@@ -31,15 +31,18 @@ endif()
 #    REAL fseeko declaration (API >= 24) and breaks the build. bionic has had
 #    real fseeko/ftello since API 24 and this engine's floor is 26, so defining
 #    HAVE_FSEEKO at compile level is the truthful answer — and compat.h only
-#    ever tests it with #ifndef, so an empty-body definition is enough (it also
-#    matches the `#cmakedefine` config.h emits on the ABIs where the probe
-#    succeeds, avoiding a redefinition warning).
+#    ever tests it with #ifndef. `#cmakedefine HAVE_FSEEKO` emits
+#    `#define HAVE_FSEEKO` with an empty body. A bare `-DHAVE_FSEEKO` is
+#    `#define HAVE_FSEEKO 1`, and clang warns that the two are not the same
+#    macro. The trailing `=` makes the command-line macro empty too, so it
+#    matches config.h where the probe succeeded and still satisfies #ifndef
+#    where the probe failed.
 # 2. libmpg123: the committed third_party/mpg123-config/android/config.h
 #    hardcodes SIZEOF_OFF_T 8; on 32-bit off_t is 4 bytes unless LFS is on, and
 #    lfs_wrap.c's static assert fires. _FILE_OFFSET_BITS=64 makes off_t 64-bit
 #    (exactly what that config was generated against). Harmless on 64-bit.
 if(ANDROID)
-    add_compile_definitions(_FILE_OFFSET_BITS=64 HAVE_FSEEKO)
+    add_compile_definitions(_FILE_OFFSET_BITS=64 "HAVE_FSEEKO=")
 endif()
 
 set(AE_ROOT              ${CMAKE_CURRENT_SOURCE_DIR})

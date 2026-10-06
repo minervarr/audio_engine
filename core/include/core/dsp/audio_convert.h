@@ -47,7 +47,6 @@ inline void floatToInt16Dither(const float* src, int16_t* dst, int sampleCount,
 #if CONVERT_HAS_NEON
     // Process 4 samples at a time with NEON
     const float32x4_t scale = vdupq_n_f32(32767.0f);
-    const float32x4_t ditherScale = vdupq_n_f32(1.0f / 65536.0f * 32767.0f);
     int i = 0;
     for (; i + 3 < sampleCount; i += 4) {
         float32x4_t s = vld1q_f32(&src[i]);

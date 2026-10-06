@@ -14,10 +14,12 @@ set(AE_THIRD_PARTY ${AE_ROOT}/third_party)
 # 32-bit Android (armeabi-v7a) quirks in the vendored decoders — see the long
 # comment in the repo-root CMakeLists.txt (this project repeats it in brief):
 # HAVE_FSEEKO stops libFLAC's compat.h from `#define fseeko fseek` into
-# bionic's real API-24 fseeko (bionic has had it since 24; our floor is 26),
-# and _FILE_OFFSET_BITS=64 gives 32-bit off_t the 8 bytes mpg123's committed
+# bionic's real API-24 fseeko (bionic has had it since 24; our floor is 26).
+# The `=` keeps the macro empty, matching `#cmakedefine HAVE_FSEEKO` in
+# config.h — a bare `-DHAVE_FSEEKO` is 1, and clang warns on the clash.
+# _FILE_OFFSET_BITS=64 gives 32-bit off_t the 8 bytes mpg123's committed
 # android config.h promises. Both are no-ops on 64-bit ABIs.
-add_compile_definitions(_FILE_OFFSET_BITS=64 HAVE_FSEEKO)
+add_compile_definitions(_FILE_OFFSET_BITS=64 "HAVE_FSEEKO=")
 
 # libusb static lib — one shared definition for every platform. On Android the
 # helper selects the usbfs backend + the vendored android/config.h.

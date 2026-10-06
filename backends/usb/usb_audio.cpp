@@ -91,7 +91,9 @@ static inline uint32_t millis_now() {
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint32_t>(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL);
+    const auto sec = static_cast<unsigned long long>(ts.tv_sec);
+    const auto nsec = static_cast<unsigned long long>(ts.tv_nsec);
+    return static_cast<uint32_t>(sec * 1000ULL + nsec / 1000000ULL);
 #endif
 }
 #include <cmath>
@@ -99,6 +101,25 @@ static inline uint32_t millis_now() {
 #include <unordered_map>
 #include <thread>
 #include <cerrno>
+
+// libusb's packet fields are unsigned. This driver's counts are int because
+// they are differences. The ring, mlock and the heap take size_t. These
+// casts are the bits the compiler was already inserting.
+static inline size_t asSize(int n) {
+    return static_cast<size_t>(n);
+}
+static inline unsigned asUnsigned(int n) {
+    return static_cast<unsigned>(n);
+}
+
+// bmRequestType is one byte of three fields. libusb types the fields as
+// different enums, so the OR is on the byte values.
+template <class Dir, class Type, class Recip>
+static constexpr uint8_t usbRequest(Dir dir, Type type, Recip recip) {
+    return static_cast<uint8_t>(static_cast<uint8_t>(dir)
+                              | static_cast<uint8_t>(type)
+                              | static_cast<uint8_t>(recip));
+}
 
 // Diagnostic: when true, the engine does not submit the feedback IN transfer
 // and ignores the feedback callback's stored values. submitTransfer() then
@@ -843,7 +864,7 @@ bool UsbAudioDriver::setSampleRate(int endpoint, int rate) {
     data[2] = static_cast<uint8_t>((rate >> 16) & 0xFF);
 
     int rc = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_ENDPOINT,
+        usbRequest(LIBUSB_ENDPOINT_OUT, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_ENDPOINT),
         UAC_SET_CUR,
         0x0100, // SAMPLING_FREQ_CONTROL
         static_cast<uint16_t>(endpoint),
@@ -872,7 +893,7 @@ bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate, int controlInterfa
     uint16_t wIndex = (uint16_t)((clockId << 8) | control);
 
     int rc = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+        usbRequest(LIBUSB_ENDPOINT_OUT, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_INTERFACE),
         UAC_SET_CUR,
         (UAC2_CS_CONTROL_SAM_FREQ << 8),
         wIndex,
@@ -893,7 +914,7 @@ bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate, int controlInterfa
     // here differs from `rate`, the SET_CUR didn't take effect.
     uint8_t readBuf[4] = {0};
     int rcRead = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+        usbRequest(LIBUSB_ENDPOINT_IN, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_INTERFACE),
         UAC_GET_CUR,
         (UAC2_CS_CONTROL_SAM_FREQ << 8),
         wIndex,
@@ -916,7 +937,7 @@ bool UsbAudioDriver::setSampleRateUAC2(int clockId, int rate, int controlInterfa
     // Verify clock is valid
     uint8_t validBuf[1] = {0};
     rc = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+        usbRequest(LIBUSB_ENDPOINT_IN, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_INTERFACE),
         UAC_GET_CUR,
         (UAC2_CS_CONTROL_CLOCK_VALID << 8),
         wIndex,
@@ -940,8 +961,8 @@ bool UsbAudioDriver::queryHwVolumeRange() {
 
     // UAC2 GET RANGE on FU_VOLUME_CONTROL, master channel.
     // Response: wNumSubRanges (2 bytes) + N * (wMIN, wMAX, wRES) each 2 bytes Q8.8 dB.
-    const uint8_t bmRequest = LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS
-                            | LIBUSB_RECIPIENT_INTERFACE;
+    const uint8_t bmRequest = usbRequest(LIBUSB_ENDPOINT_IN, LIBUSB_REQUEST_TYPE_CLASS,
+                                             LIBUSB_RECIPIENT_INTERFACE);
     const uint8_t bRequest = UAC2_RANGE;
     const uint16_t wValue = (UAC_FU_VOLUME_CONTROL << 8) | 0;  // master channel
     const uint16_t wIndex = (uint16_t)((volumeFuUnitId << 8) | acInterfaceNum);
@@ -960,13 +981,13 @@ bool UsbAudioDriver::queryHwVolumeRange() {
             if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
             return false;
         }
-        uint16_t n = (uint16_t)header[0] | ((uint16_t)header[1] << 8);
+        const uint16_t n = static_cast<uint16_t>(header[0] | (header[1] << 8));
         if (n == 0) {
             if (tempClaim) libusb_release_interface(handle, acInterfaceNum);
             return false;
         }
         int totalLen = 2 + (int)n * 6;
-        std::vector<uint8_t> buf(totalLen, 0);
+        std::vector<uint8_t> buf(asSize(totalLen), 0);
         rc = libusb_control_transfer(handle, bmRequest, bRequest, wValue, wIndex,
                                      buf.data(), (uint16_t)totalLen, 1000);
         if (rc < totalLen) {
@@ -977,8 +998,8 @@ bool UsbAudioDriver::queryHwVolumeRange() {
         // Take the widest range across all sub-ranges (most DACs report one).
         int16_t minDb = 32767, maxDb = -32768;
         uint16_t res = 256;
-        for (int i = 0; i < n; i++) {
-            int off = 2 + i * 6;
+        for (uint16_t i = 0; i < n; i++) {
+            const size_t off = 2u + static_cast<size_t>(i) * 6u;
             int16_t mn = (int16_t)(buf[off]     | ((uint16_t)buf[off + 1] << 8));
             int16_t mx = (int16_t)(buf[off + 2] | ((uint16_t)buf[off + 3] << 8));
             uint16_t rs = (uint16_t)(buf[off + 4] | ((uint16_t)buf[off + 5] << 8));
@@ -1012,7 +1033,7 @@ bool UsbAudioDriver::setHwVolumeDbQ8(int valueDbQ8) {
     const uint16_t wIndex = (uint16_t)((volumeFuUnitId << 8) | acInterfaceNum);
 
     int rc = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+        usbRequest(LIBUSB_ENDPOINT_OUT, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_INTERFACE),
         UAC_SET_CUR, wValue, wIndex, data, sizeof(data), 1000);
     if (rc < 0) {
         LOGE("setHwVolumeDbQ8(%d) failed: %s", valueDbQ8, libusb_error_name(rc));
@@ -1029,7 +1050,7 @@ bool UsbAudioDriver::setHwMute(bool muted) {
     const uint16_t wIndex = (uint16_t)((volumeFuUnitId << 8) | acInterfaceNum);
 
     int rc = libusb_control_transfer(handle,
-        LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+        usbRequest(LIBUSB_ENDPOINT_OUT, LIBUSB_REQUEST_TYPE_CLASS, LIBUSB_RECIPIENT_INTERFACE),
         UAC_SET_CUR, wValue, wIndex, data, sizeof(data), 1000);
     if (rc < 0) {
         LOGE("setHwMute(%d) failed: %s", muted, libusb_error_name(rc));
@@ -1046,9 +1067,8 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId, int controlIn
     if (!handle) return result;
 
     const int control = controlInterfaceNum >= 0 ? controlInterfaceNum : acInterfaceNum;
-    const uint8_t bmRequest = LIBUSB_ENDPOINT_IN
-                            | LIBUSB_REQUEST_TYPE_CLASS
-                            | LIBUSB_RECIPIENT_INTERFACE;
+    const uint8_t bmRequest = usbRequest(LIBUSB_ENDPOINT_IN, LIBUSB_REQUEST_TYPE_CLASS,
+                                             LIBUSB_RECIPIENT_INTERFACE);
     const uint8_t bRequest = 0x02;  // RANGE
     const uint16_t wValue = (UAC2_CS_CONTROL_SAM_FREQ << 8);
     const uint16_t wIndex = (uint16_t)((clockId << 8) | control);
@@ -1073,7 +1093,7 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId, int controlIn
         if (tempClaim) libusb_release_interface(handle, control);
         return result;
     }
-    uint16_t numSubRanges = (uint16_t)header[0] | ((uint16_t)header[1] << 8);
+    const uint16_t numSubRanges = static_cast<uint16_t>(header[0] | (header[1] << 8));
     if (numSubRanges == 0) {
         LOGI("UAC2 GET RANGE: zero sub-ranges reported");
         if (tempClaim) libusb_release_interface(handle, control);
@@ -1081,7 +1101,7 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId, int controlIn
     }
 
     int totalLen = 2 + (int)numSubRanges * 12;
-    std::vector<uint8_t> buf(totalLen, 0);
+    std::vector<uint8_t> buf(asSize(totalLen), 0);
     rc = libusb_control_transfer(handle, bmRequest, bRequest, wValue, wIndex,
                                  buf.data(), (uint16_t)totalLen, 1000);
     if (rc < totalLen) {
@@ -1093,8 +1113,8 @@ std::vector<int> UsbAudioDriver::queryUac2SampleRates(int clockId, int controlIn
     LOGD("UAC2 Clock %d: %d sub-range(s)", clockId, (int)numSubRanges);
     const int commonRates[] = {44100, 48000, 88200, 96000, 176400, 192000,
                                352800, 384000, 705600, 768000};
-    for (int i = 0; i < numSubRanges; i++) {
-        int off = 2 + i * 12;
+    for (uint16_t i = 0; i < numSubRanges; i++) {
+        const size_t off = 2u + static_cast<size_t>(i) * 12u;
         uint32_t dMin = (uint32_t)buf[off]
                       | ((uint32_t)buf[off + 1] << 8)
                       | ((uint32_t)buf[off + 2] << 16)
@@ -1216,7 +1236,7 @@ bool UsbAudioDriver::configure(int sampleRate, int channels, int bitDepth, bool 
     int ringSize = (int)((int64_t)configuredRate * bytesPerFrame * playbackRingMs / 1000);
     if (ringSize < 131072) ringSize = 131072;
     delete ringBuffer;
-    ringBuffer = new RingBuffer(ringSize);
+    ringBuffer = new RingBuffer(asSize(ringSize));
     LOGI("Ring buffer allocated in configure(): %d bytes (%.0f ms)",
          ringSize, ringSize * 1000.0 / (configuredRate * bytesPerFrame));
 
@@ -1388,19 +1408,19 @@ void UsbAudioDriver::submitTransfer(int index) {
             got = packetBytes;
         } else if (SEND_SILENCE || isPaused.load(std::memory_order_relaxed)) {
             // A4 diagnostic or paused: payload is zeros, no ring read at all.
-            memset(buf + offset, 0, packetBytes);
+            memset(buf + offset, 0, asSize(packetBytes));
             got = packetBytes;
         } else if (ringBuffer) {
-            got = (int)ringBuffer->read(buf + offset, packetBytes);
+            got = (int)ringBuffer->read(buf + offset, asSize(packetBytes));
             if (got < 0) got = 0; // Prevent negative offsets and heap corruption!
             realBytes += got;
         }
         if (got < packetBytes) {
-            memset(buf + offset + got, 0, packetBytes - got);
+            memset(buf + offset + got, 0, asSize(packetBytes - got));
             if (got < packetBytes && packetBytes > 0) underrun = true;
         }
 
-        xfr->iso_packet_desc[p].length = packetBytes;
+        xfr->iso_packet_desc[p].length = asUnsigned(packetBytes);
         totalFilled += packetBytes;
     }
 
@@ -1448,7 +1468,7 @@ void UsbAudioDriver::handleFeedbackComplete(struct libusb_transfer* transfer) {
     if (!streaming.load()) return;
 
     if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
-        int actualLen = transfer->iso_packet_desc[0].actual_length;
+        const int actualLen = static_cast<int>(transfer->iso_packet_desc[0].actual_length);
         if (actualLen >= 3) {
             uint32_t fb;
             if (actualLen >= 4 || uacVersion == 2) {
@@ -1563,7 +1583,7 @@ bool UsbAudioDriver::start() {
     if (ringSize < 131072) ringSize = 131072;
     if (!ringBuffer || (int)ringBuffer->getCapacity() != ringSize) {
         delete ringBuffer;
-        ringBuffer = new RingBuffer(ringSize);
+        ringBuffer = new RingBuffer(asSize(ringSize));
         LOGI("Ring buffer allocated in start(): %d bytes (%.0f ms)",
              ringSize, ringSize * 1000.0 / (configuredRate * bytesPerFrame));
     } else {
@@ -1682,11 +1702,11 @@ bool UsbAudioDriver::start() {
             stop();
             return false;
         }
-        transferBuffers[i] = new uint8_t[maxBufSize];
-        memset(transferBuffers[i], 0, maxBufSize); // pre-fault pages
+        transferBuffers[i] = new uint8_t[asSize(maxBufSize)];
+        memset(transferBuffers[i], 0, asSize(maxBufSize)); // pre-fault pages
 
         // Lock transfer buffer pages
-        if (mlock(transferBuffers[i], maxBufSize) != 0) {
+        if (mlock(transferBuffers[i], asSize(maxBufSize)) != 0) {
 #ifdef _WIN32
             LOGI("mlock transfer[%d] failed: GetLastError=%lu (non-fatal)",
                  i, GetLastError());
@@ -1703,7 +1723,7 @@ bool UsbAudioDriver::start() {
             packetsPerTransfer,
             transferCallback, &transferCtx[i], 1000);
 
-        libusb_set_iso_packet_lengths(transfers[i], bytesPerPacket);
+        libusb_set_iso_packet_lengths(transfers[i], asUnsigned(bytesPerPacket));
     }
 
     // Initialize feedback state
@@ -1737,10 +1757,10 @@ bool UsbAudioDriver::start() {
                 int pktBytes = frames * bytesPerFrame;
                 if (pktBytes > effectiveMaxPkt) pktBytes = effectiveMaxPkt;
                 int got = ringBuffer
-                    ? (int)ringBuffer->read(buf + totalFilled, pktBytes) : 0;
+                    ? (int)ringBuffer->read(buf + totalFilled, asSize(pktBytes)) : 0;
                 if (got < pktBytes)
-                    memset(buf + totalFilled + got, 0, pktBytes - got);
-                xfr->iso_packet_desc[p].length = pktBytes;
+                    memset(buf + totalFilled + got, 0, asSize(pktBytes - got));
+                xfr->iso_packet_desc[p].length = asUnsigned(pktBytes);
                 totalFilled += pktBytes;
                 xfrReal += got;
                 xfrReq  += pktBytes;
@@ -1799,7 +1819,7 @@ bool UsbAudioDriver::start() {
                 feedbackBuffer, fbPktSize,
                 1, // 1 iso packet
                 feedbackCallback, this, 1000);
-            libusb_set_iso_packet_lengths(feedbackTransfer, fbPktSize);
+            libusb_set_iso_packet_lengths(feedbackTransfer, asUnsigned(fbPktSize));
 
             rc = libusb_submit_transfer(feedbackTransfer);
             if (rc < 0) {
@@ -1890,7 +1910,7 @@ int UsbAudioDriver::write(const uint8_t* data, int length) {
         if (aligned <= 0) return 0;
         length = std::min(length, aligned);
     }
-    return (int)ringBuffer->write(data, length);
+    return (int)ringBuffer->write(data, asSize(length));
 }
 
 int UsbAudioDriver::writeFloat32(const float* __restrict data, int numSamples) {
@@ -1962,7 +1982,7 @@ int UsbAudioDriver::writeFloat32(const float* __restrict data, int numSamples) {
             outBytes += subslotBytes;
         }
 
-        int written = (int)ringBuffer->write(convBuf, outBytes);
+        int written = (int)ringBuffer->write(convBuf, asSize(outBytes));
         int samplesWritten = written / subslotBytes;
         totalConsumed += samplesWritten;
         if (samplesWritten < batch) break;
@@ -1999,7 +2019,7 @@ int UsbAudioDriver::writeInt16(const int16_t* data, int numSamples) {
         const int outBytes = ae::usbpack::packInt16Dyn(
             data + totalConsumed, batch, convBuf, subslotBytes, gain);
 
-        int written = (int)ringBuffer->write(convBuf, outBytes);
+        int written = (int)ringBuffer->write(convBuf, asSize(outBytes));
         int samplesWritten = written / subslotBytes;
         totalConsumed += samplesWritten;
         if (samplesWritten < batch) break;
@@ -2029,7 +2049,7 @@ int UsbAudioDriver::writeInt24Packed(const uint8_t* data, int numBytes) {
     if (subslotBytes == 3 && gain >= ae::usbpack::kUnityGain) {
         const size_t space = ringBuffer->getFreeSpace();
         int alignedBytes = bytesPerFrame > 0
-            ? (int)(space / bytesPerFrame) * bytesPerFrame : (int)space;
+            ? (int)(space / asSize(bytesPerFrame)) * bytesPerFrame : (int)space;
         const int toWrite = std::min(numSamples * 3, alignedBytes);
         if (toWrite <= 0) return 0;
         const int written = (int)ringBuffer->write(data, (size_t)toWrite);
@@ -2051,7 +2071,7 @@ int UsbAudioDriver::writeInt24Packed(const uint8_t* data, int numBytes) {
         const int outBytes = ae::usbpack::packInt24Dyn(
             data + (size_t)totalConsumed * 3, batch, convBuf, subslotBytes, gain);
 
-        int written = (int)ringBuffer->write(convBuf, outBytes);
+        int written = (int)ringBuffer->write(convBuf, asSize(outBytes));
         int samplesWritten = written / subslotBytes;
         totalConsumed += samplesWritten;
         if (samplesWritten < batch) break;
@@ -2080,7 +2100,7 @@ int UsbAudioDriver::writeInt32(const int32_t* data, int numSamples) {
     if (subslotBytes == 4 && gain >= ae::usbpack::kUnityGain) {
         const size_t space = ringBuffer->getFreeSpace();
         int alignedBytes = bytesPerFrame > 0
-            ? (int)(space / bytesPerFrame) * bytesPerFrame : (int)space;
+            ? (int)(space / asSize(bytesPerFrame)) * bytesPerFrame : (int)space;
         const int toWrite = std::min(numSamples * 4, alignedBytes);
         if (toWrite <= 0) return 0;
         const int written = (int)ringBuffer->write(
@@ -2103,7 +2123,7 @@ int UsbAudioDriver::writeInt32(const int32_t* data, int numSamples) {
         const int outBytes = ae::usbpack::packInt32Dyn(
             data + totalConsumed, batch, convBuf, subslotBytes, gain);
 
-        int written = (int)ringBuffer->write(convBuf, outBytes);
+        int written = (int)ringBuffer->write(convBuf, asSize(outBytes));
         int samplesWritten = written / subslotBytes;
         totalConsumed += samplesWritten;
         if (samplesWritten < batch) break;
@@ -2127,7 +2147,7 @@ int UsbAudioDriver::getPendingPlaybackMs() const {
     int bytesPerFrame = configuredSubslotSize * configuredChannels;
     if (bytesPerFrame <= 0) return 0;
     int64_t ringFrames = ringBuffer
-        ? (int64_t)(ringBuffer->getAvailable() / bytesPerFrame) : 0;
+        ? (int64_t)(ringBuffer->getAvailable() / asSize(bytesPerFrame)) : 0;
     int64_t inFlight = (int64_t)framesSubmitted_.load(std::memory_order_relaxed)
                      - (int64_t)framesPlayed_.load(std::memory_order_relaxed);
     if (inFlight < 0) inFlight = 0;  // transient after flush() / counter reset
@@ -2211,7 +2231,7 @@ void UsbAudioDriver::stop() {
         }
         if (transferBuffers[i]) {
             if (transferBufSize > 0) {
-                munlock(transferBuffers[i], transferBufSize);
+                munlock(transferBuffers[i], asSize(transferBufSize));
             }
             delete[] transferBuffers[i];
             transferBuffers[i] = nullptr;
@@ -2523,13 +2543,13 @@ void UsbAudioDriver::handleCaptureComplete(struct libusb_transfer* transfer, int
             packetsNotCompleted++;
             continue;
         }
-        int len = pkt.actual_length;
+        const int len = static_cast<int>(pkt.actual_length);
         if (len <= 0) {
             packetsEmptyCompleted++;
             continue;
         }
         uint8_t* src = transfer->buffer + (capEffectiveMaxPkt * p);
-        if (capRingBuffer) capRingBuffer->write(src, len);
+        if (capRingBuffer) capRingBuffer->write(src, asSize(len));
         if (capMeasurePackets.load(std::memory_order_relaxed) < 64) {
             capMeasureBytes.fetch_add(len, std::memory_order_relaxed);
             capMeasurePackets.fetch_add(1, std::memory_order_relaxed);
@@ -2596,7 +2616,7 @@ void UsbAudioDriver::submitCaptureTransfer(int index) {
     // device-paced and only the actual_length on completion tells us how much
     // arrived. No data fill -- the previous callback already drained it.
     for (int p = 0; p < capPacketsPerTransfer; p++) {
-        xfr->iso_packet_desc[p].length = capEffectiveMaxPkt;
+        xfr->iso_packet_desc[p].length = asUnsigned(capEffectiveMaxPkt);
         xfr->iso_packet_desc[p].actual_length = 0;
     }
     xfr->length = capEffectiveMaxPkt * capPacketsPerTransfer;
@@ -2644,7 +2664,7 @@ bool UsbAudioDriver::startCapture() {
     int ringSize = (int)((int64_t)capRate * bytesPerFrame * capRingMs / 1000);
     if (ringSize < 65536) ringSize = 65536;
     delete capRingBuffer;
-    capRingBuffer = new RingBuffer(ringSize);
+    capRingBuffer = new RingBuffer(asSize(ringSize));
     if (mlock(capRingBuffer->getBuffer(), capRingBuffer->getCapacity()) != 0) {
         LOGD("mlock capture ring buffer failed: %s (non-fatal)", strerror(errno));
     }
@@ -2747,9 +2767,9 @@ bool UsbAudioDriver::startCapture() {
             stopCapture();
             return false;
         }
-        capTransferBuffers[i] = new uint8_t[capTransferBufSize];
-        memset(capTransferBuffers[i], 0, capTransferBufSize);
-        if (mlock(capTransferBuffers[i], capTransferBufSize) != 0) {
+        capTransferBuffers[i] = new uint8_t[asSize(capTransferBufSize)];
+        memset(capTransferBuffers[i], 0, asSize(capTransferBufSize));
+        if (mlock(capTransferBuffers[i], asSize(capTransferBufSize)) != 0) {
             LOGD("mlock capture transfer[%d] failed: %s (non-fatal)", i, strerror(errno));
         }
 
@@ -2760,7 +2780,7 @@ bool UsbAudioDriver::startCapture() {
             capTransferBuffers[i], capTransferBufSize,
             capPacketsPerTransfer,
             captureCallback, &capTransferCtx[i], 1000);
-        libusb_set_iso_packet_lengths(capTransfers[i], capEffectiveMaxPkt);
+        libusb_set_iso_packet_lengths(capTransfers[i], asUnsigned(capEffectiveMaxPkt));
     }
 
     capStreaming.store(true);
@@ -2840,7 +2860,7 @@ int UsbAudioDriver::readCapture(uint8_t* out, int maxBytes) {
         if (aligned <= 0) return 0;
         maxBytes = aligned;
     }
-    return (int)capRingBuffer->read(out, maxBytes);
+    return (int)capRingBuffer->read(out, asSize(maxBytes));
 }
 
 void UsbAudioDriver::stopCapture() {
@@ -2873,7 +2893,7 @@ void UsbAudioDriver::stopCapture() {
         }
         if (capTransferBuffers[i]) {
             if (capTransferBufSize > 0) {
-                munlock(capTransferBuffers[i], capTransferBufSize);
+                munlock(capTransferBuffers[i], asSize(capTransferBufSize));
             }
             delete[] capTransferBuffers[i];
             capTransferBuffers[i] = nullptr;
