@@ -239,18 +239,27 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(ae_alsa PUBLIC ae_core ALSA::ALSA Threads::Threads)
 
     # JACK2: client of the user's running jackd. Real libjack, NEVER pipewire-jack.
-    find_package(PkgConfig)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(JACK jack)
-    endif()
-    if(JACK_FOUND)
+    # Probed with plain CMake rather than pkg-config: jack.pc only ever said
+    # "-ljack -I/usr/include", which find_library/find_path answer directly, and
+    # a missing pkgconf should not be able to fail an otherwise complete build.
+    find_path(JACK_INCLUDE_DIR jack/jack.h)
+    find_library(JACK_LIBRARY NAMES jack)
+    if(JACK_INCLUDE_DIR AND JACK_LIBRARY)
+        # jack.pc carried `jack_implementation=jack2`; that .pc was the only
+        # place the jack2/pipewire-jack distinction lived. Approximate it: jack2
+        # installs the `jackd` server binary, the pipewire-jack shim does not.
+        find_program(JACKD_EXECUTABLE jackd)
+        if(NOT JACKD_EXECUTABLE)
+            message(WARNING "libjack found but no `jackd` binary — this looks like "
+                            "pipewire-jack. ae_jack expects a real jack2 server.")
+        endif()
         add_library(ae_jack STATIC
             ${AE_BACKENDS}/jack/jack_source.cpp
             ${AE_BACKENDS}/jack/jack_sink.cpp)
-        target_include_directories(ae_jack PUBLIC ${AE_BACKENDS}/jack ${JACK_INCLUDE_DIRS})
-        target_link_libraries(ae_jack PUBLIC ae_core ${JACK_LIBRARIES} Threads::Threads)
+        target_include_directories(ae_jack PUBLIC ${AE_BACKENDS}/jack ${JACK_INCLUDE_DIR})
+        target_link_libraries(ae_jack PUBLIC ae_core ${JACK_LIBRARY} Threads::Threads)
     else()
-        message(WARNING "libjack not found via pkg-config — skipping ae_jack. "
+        message(WARNING "libjack not found — skipping ae_jack. "
                         "Install jack2 (NOT pipewire-jack) and reconfigure.")
     endif()
 
@@ -263,11 +272,12 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     # ae_bluetooth)` rather than assuming. LDAC and aptX are deliberately NOT
     # required here -- SBC is mandatory in A2DP and is what ships first; the
     # vendor codecs are additive and gate themselves the same way.
-    if(PkgConfig_FOUND)
-        pkg_check_modules(SDBUS libsystemd)
-        pkg_check_modules(SBC sbc)
-    endif()
-    if(SDBUS_FOUND AND SBC_FOUND)
+    # Located the same way as ae_jack above — plain CMake, no pkg-config.
+    find_path(SDBUS_INCLUDE_DIR systemd/sd-bus.h)
+    find_library(SDBUS_LIBRARY NAMES systemd)
+    find_path(SBC_INCLUDE_DIR sbc/sbc.h)
+    find_library(SBC_LIBRARY NAMES sbc)
+    if(SDBUS_INCLUDE_DIR AND SDBUS_LIBRARY AND SBC_INCLUDE_DIR AND SBC_LIBRARY)
         add_library(ae_bluetooth STATIC
             ${AE_BACKENDS}/bluetooth/a2dp_sbc.cpp
             ${AE_BACKENDS}/bluetooth/sbc_encoder.cpp
@@ -275,9 +285,9 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
             ${AE_BACKENDS}/bluetooth/bluez_endpoint.cpp
             ${AE_BACKENDS}/bluetooth/bluetooth_sink.cpp)
         target_include_directories(ae_bluetooth PUBLIC
-            ${AE_BACKENDS}/bluetooth ${SDBUS_INCLUDE_DIRS} ${SBC_INCLUDE_DIRS})
+            ${AE_BACKENDS}/bluetooth ${SDBUS_INCLUDE_DIR} ${SBC_INCLUDE_DIR})
         target_link_libraries(ae_bluetooth PUBLIC
-            ae_core ${SDBUS_LIBRARIES} ${SBC_LIBRARIES} Threads::Threads)
+            ae_core ${SDBUS_LIBRARY} ${SBC_LIBRARY} Threads::Threads)
     else()
         message(STATUS "sd-bus (libsystemd) or libsbc not found - skipping ae_bluetooth. "
                        "Install systemd and sbc development headers to build the "
@@ -314,7 +324,7 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
         add_executable(play_wav_to_alsa    tools/play_wav_to_alsa.cpp)
         target_link_libraries(play_wav_to_alsa ae_alsa)
 
-        if(JACK_FOUND)
+        if(TARGET ae_jack)
             add_executable(list_jack_ports     tools/list_jack_ports.cpp)
             target_link_libraries(list_jack_ports ae_jack)
             add_executable(capture_jack_to_wav tools/capture_jack_to_wav.cpp)
