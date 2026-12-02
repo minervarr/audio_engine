@@ -417,38 +417,45 @@ bool Endpoint::waitForTransport(const std::string& devicePath, int timeoutMs) {
     return stateCv_.wait_until(lk, deadline, ours);
 }
 
+// ConnectProfile/DisconnectProfile are sent on their OWN short-lived
+// connection, never on bus_. BlueZ answers ConnectProfile only after it has
+// called SelectConfiguration back on OUR endpoint, and that callback arrives on
+// bus_ and is dispatched by the pump -- which needs busMu_. Holding busMu_
+// across a blocking call on bus_ therefore deadlocked until BlueZ gave up
+// ("Unable to select a valid configuration", 25 s, "Connection timed out").
+static bool callProfile(const char* method, const std::string& devicePath,
+                        std::string& errOut) {
+    sd_bus* b = nullptr;
+    int r = sd_bus_open_system(&b);
+    if (r < 0) {
+        errOut = strerror(-r);
+        return false;
+    }
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    r = sd_bus_call_method(b, kBluez, devicePath.c_str(), kIfaceDevice, method,
+                           &err, nullptr, "s", kUuidA2dpSink);
+    if (r < 0) errOut = err.message ? err.message : strerror(-r);
+    sd_bus_error_free(&err);
+    sd_bus_unref(b);
+    return r >= 0;
+}
+
 bool Endpoint::connectProfile(const std::string& devicePath) {
     if (!bus_ || devicePath.empty()) return false;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r;
-    {
-        std::lock_guard<std::mutex> lk(busMu_);
-        r = sd_bus_call_method(bus_, kBluez, devicePath.c_str(), kIfaceDevice,
-                               "ConnectProfile", &err, nullptr, "s", kUuidA2dpSink);
-    }
-    if (r < 0) {
-        std::lock_guard<std::mutex> lk(stateMu_);
-        lastError_ = err.message ? err.message : strerror(-r);
-    }
-    sd_bus_error_free(&err);
-    return r >= 0;
+    std::string e;
+    if (callProfile("ConnectProfile", devicePath, e)) return true;
+    std::lock_guard<std::mutex> lk(stateMu_);
+    lastError_ = e;
+    return false;
 }
 
 bool Endpoint::disconnectProfile(const std::string& devicePath) {
     if (!bus_ || devicePath.empty()) return false;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r;
-    {
-        std::lock_guard<std::mutex> lk(busMu_);
-        r = sd_bus_call_method(bus_, kBluez, devicePath.c_str(), kIfaceDevice,
-                               "DisconnectProfile", &err, nullptr, "s", kUuidA2dpSink);
-    }
-    if (r < 0) {
-        std::lock_guard<std::mutex> lk(stateMu_);
-        lastError_ = err.message ? err.message : strerror(-r);
-    }
-    sd_bus_error_free(&err);
-    return r >= 0;
+    std::string e;
+    if (callProfile("DisconnectProfile", devicePath, e)) return true;
+    std::lock_guard<std::mutex> lk(stateMu_);
+    lastError_ = e;
+    return false;
 }
 
 bool Endpoint::acquire(Transport& out) {

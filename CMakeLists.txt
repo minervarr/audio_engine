@@ -186,11 +186,16 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         ${AE_BACKENDS}/bluetooth/a2dp_sbc.cpp)
     target_include_directories(a2dp_sbc_test PRIVATE ${AE_ROOT})
 
+    # The Reference EQ word-length reduction (core/dsp/requantize.h), asserted
+    # as PROPERTIES rather than against a frozen copy of itself. Header-only.
+    add_executable(requantize_test ${AE_ROOT}/tests/requantize_test.cpp)
+    target_link_libraries(requantize_test PRIVATE ae_core)
+
     add_executable(dsp_bench ${AE_ROOT}/tests/dsp_bench.cpp)
     target_link_libraries(dsp_bench PRIVATE ae_core)
     target_include_directories(dsp_bench PRIVATE ${AE_BACKENDS}/usb)
 
-    foreach(t dsp_null_test dsp_bench a2dp_sbc_test)
+    foreach(t dsp_null_test dsp_bench a2dp_sbc_test requantize_test)
         if(MSVC)
             target_compile_options(${t} PRIVATE /O2 /fp:precise)
         else()
@@ -313,6 +318,10 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
             target_link_libraries(play_wav_to_bluetooth ae_bluetooth)
             target_include_directories(play_wav_to_bluetooth PRIVATE
                 ${AE_ROOT} ${AE_ROOT}/tools)
+            # Telemetry/bisect tool: a known tone with nothing else in the way.
+            add_executable(bt_stream_probe tools/bt_stream_probe.cpp)
+            target_link_libraries(bt_stream_probe ae_bluetooth)
+            target_include_directories(bt_stream_probe PRIVATE ${AE_ROOT})
         endif()
         add_executable(capture_usb_to_wav  tools/capture_usb_to_wav.cpp)
         target_link_libraries(capture_usb_to_wav ae_usb)

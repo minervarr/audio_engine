@@ -86,7 +86,7 @@ bool selectSbcConfiguration(const SbcCaps& sinkCaps, int wantedRate,
     if (wantedBit && (sinkCaps.freq & wantedBit)) {
         out.freq = wantedBit;
     } else {
-        static const uint8_t order[] = { kFreq48000, kFreq44100, kFreq32000, kFreq16000 };
+        static constexpr uint8_t order[] = { kFreq48000, kFreq44100, kFreq32000, kFreq16000 };
         out.freq = preferOneOf(sinkCaps.freq, order, sizeof(order));
     }
     if (!out.freq) return false;
@@ -97,10 +97,10 @@ bool selectSbcConfiguration(const SbcCaps& sinkCaps, int wantedRate,
     // signal on most music. Dual channel is two independent mono streams and
     // is worse for anything correlated; it is here only as a fallback.
     if (wantedChannels <= 1) {
-        static const uint8_t order[] = { kChanMono, kChanJointStereo, kChanStereo, kChanDual };
+        static constexpr uint8_t order[] = { kChanMono, kChanJointStereo, kChanStereo, kChanDual };
         out.channelMode = preferOneOf(sinkCaps.channelMode, order, sizeof(order));
     } else {
-        static const uint8_t order[] = { kChanJointStereo, kChanStereo, kChanDual, kChanMono };
+        static constexpr uint8_t order[] = { kChanJointStereo, kChanStereo, kChanDual, kChanMono };
         out.channelMode = preferOneOf(sinkCaps.channelMode, order, sizeof(order));
     }
     if (!out.channelMode) return false;
@@ -111,15 +111,15 @@ bool selectSbcConfiguration(const SbcCaps& sinkCaps, int wantedRate,
     // frequency resolution is finer. LOUDNESS over SNR is the A2DP
     // specification's own recommendation.
     {
-        static const uint8_t order[] = { kBlocks16, kBlocks12, kBlocks8, kBlocks4 };
+        static constexpr uint8_t order[] = { kBlocks16, kBlocks12, kBlocks8, kBlocks4 };
         out.blockLength = preferOneOf(sinkCaps.blockLength, order, sizeof(order));
     }
     {
-        static const uint8_t order[] = { kSubbands8, kSubbands4 };
+        static constexpr uint8_t order[] = { kSubbands8, kSubbands4 };
         out.subbands = preferOneOf(sinkCaps.subbands, order, sizeof(order));
     }
     {
-        static const uint8_t order[] = { kAllocLoudness, kAllocSnr };
+        static constexpr uint8_t order[] = { kAllocLoudness, kAllocSnr };
         out.allocation = preferOneOf(sinkCaps.allocation, order, sizeof(order));
     }
     if (!out.blockLength || !out.subbands || !out.allocation) return false;

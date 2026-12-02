@@ -52,6 +52,9 @@ struct SinkDevice {
     std::string address;     // XX:XX:XX:XX:XX:XX
     std::string name;        // the Alias, which is what a listener recognises
     bool connected = false;
+    // The device's UUIDs include Audio Sink. True with hasSbc == false means
+    // "a sink whose A2DP profile nobody has connected yet".
+    bool offersSink = false;
 
     // The device's SBC stream endpoint, when it has one. Every A2DP sink is
     // required to, so an empty path here is worth reporting rather than

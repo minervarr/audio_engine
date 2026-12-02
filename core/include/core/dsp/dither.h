@@ -1,6 +1,11 @@
 #ifndef AE_CORE_DSP_DITHER_H
 #define AE_CORE_DSP_DITHER_H
 
+// DEPRECATED for the Reference EQ output stage: use ae::Requantizer
+// (requantize.h). The classes below scale to the INT32 grid, so at 16/24 bits
+// they never round to the device's own grid (their dither is ~1 int32 step).
+// Kept, frozen, until their oracle sections in dsp_null_test are retired.
+//
 // TPDF dither + the single, final quantize to the device's wire grid.
 //
 // This is the last stage of the Reference EQ resample path: everything

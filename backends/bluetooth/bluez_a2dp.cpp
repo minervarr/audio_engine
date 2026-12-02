@@ -39,8 +39,9 @@ bool isUnder(const std::string& child, const std::string& parent) {
 // — an unknown property must not abort the walk, because BlueZ adds them
 // between releases and a parser that stopped would stop working on an upgrade.
 struct PropValue {
-    enum class Kind { None, Str, Bool, Bytes, Byte } kind = Kind::None;
+    enum class Kind { None, Str, Bool, Bytes, Byte, StrList } kind = Kind::None;
     std::string str;
+    std::vector<std::string> strs;
     bool boolean = false;
     uint8_t byte = 0;
     std::vector<uint8_t> bytes;
@@ -84,6 +85,19 @@ PropValue readVariant(sd_bus_message* m) {
                 v.bytes.assign((const uint8_t*)data, (const uint8_t*)data + n);
             }
             sd_bus_message_exit_container(m);
+        }
+        return v;
+    }
+    if (std::strcmp(contents, "as") == 0) {
+        if (sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, "as") > 0) {
+            if (sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "s") > 0) {
+                const char* e = nullptr;
+                while (sd_bus_message_read_basic(m, SD_BUS_TYPE_STRING, &e) > 0 && e)
+                    v.strs.push_back(e);
+                sd_bus_message_exit_container(m);
+            }
+            sd_bus_message_exit_container(m);
+            v.kind = PropValue::Kind::StrList;
         }
         return v;
     }
@@ -186,6 +200,10 @@ std::vector<SinkDevice> Bus::sinks() {
                                 else if (propName == "Name"  && v.kind == PropValue::Kind::Str && dev.name.empty()) dev.name = v.str;
                                 else if (propName == "Adapter" && v.kind == PropValue::Kind::Str) dev.adapter = v.str;
                                 else if (propName == "Connected" && v.kind == PropValue::Kind::Bool) dev.connected = v.boolean;
+                                else if (propName == "UUIDs" && v.kind == PropValue::Kind::StrList) {
+                                    for (const std::string& u : v.strs)
+                                        if (eqNoCase(u, kUuidAudioSink)) dev.offersSink = true;
+                                }
                             } else if (ifaceName == kIfaceEndpoint) {
                                 if (propName == "UUID"  && v.kind == PropValue::Kind::Str)   ep.uuid = v.str;
                                 else if (propName == "Codec" && v.kind == PropValue::Kind::Byte) ep.codec = v.byte;
@@ -233,9 +251,17 @@ std::vector<SinkDevice> Bus::sinks() {
 
     // A device with no audio endpoint at all is not an A2DP sink -- it is a
     // mouse, a keyboard, a phone. Dropped here rather than shown and refused.
+    //
+    // EXCEPT a connected device whose UUIDs say it IS a sink: BlueZ publishes a
+    // remote's endpoints only after the A2DP profile has connected, and on a
+    // desktop that is PipeWire's doing. With PipeWire told to leave the device
+    // alone (the whole point of releasing it to us) nobody connects it, so the
+    // endpoints never appear and the speaker would be invisible. BluetoothSink::
+    // open() connects the profile itself for exactly this case.
     std::vector<SinkDevice> audioOnly;
     for (SinkDevice& d : out)
-        if (!d.codecIds.empty()) audioOnly.push_back(std::move(d));
+        if (!d.codecIds.empty() || (d.connected && d.offersSink))
+            audioOnly.push_back(std::move(d));
     return audioOnly;
 }
 
